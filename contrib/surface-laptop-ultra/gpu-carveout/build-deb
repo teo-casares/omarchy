@@ -1,0 +1,32 @@
+#!/bin/bash
+set -euo pipefail
+umask 022
+
+source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+version=$(sed -n 's/^PACKAGE_VERSION="\([^"]*\)"$/\1/p' "$source_dir/dkms.conf")
+if [[ ! $version =~ ^[0-9]+\.[0-9]+$ || $# -ne 1 ]]; then
+  echo "Usage: $0 <output.deb> (requires a valid version in dkms.conf)" >&2
+  exit 1
+fi
+
+staging_dir=$(mktemp -d)
+trap 'rm -rf -- "$staging_dir"' EXIT
+chmod 0755 "$staging_dir"
+install -Dm644 -t "$staging_dir/usr/src/n1x-carveout-memmap-$version" \
+  "$source_dir/Makefile" "$source_dir/dkms.conf" "$source_dir/n1x_carveout_memmap.c"
+install -Dm644 "$source_dir/README.md" \
+  "$staging_dir/usr/share/doc/n1x-carveout-memmap-dkms/README.md"
+mkdir -p "$staging_dir/DEBIAN"
+cat > "$staging_dir/DEBIAN/control" <<CONTROL
+Package: n1x-carveout-memmap-dkms
+Version: $version-1
+Section: kernel
+Priority: optional
+Architecture: arm64
+Depends: dkms, make
+Maintainer: Teo Casares <theodore.casares@gmail.com>
+Description: NVIDIA display carveout module for Microsoft Surface Laptop Ultra
+ Stages DKMS source for an explicit build against the selected kernel.
+CONTROL
+
+dpkg-deb --root-owner-group --build "$staging_dir" "$1"
