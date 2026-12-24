@@ -1,0 +1,6 @@
+#!/bin/bash
+# systemd runs these hooks in parallel with other sleep hooks.
+[[ $2 == "suspend" ]] || exit 0
+case $1 in
+  pre|post) exec /usr/bin/timeout -k 1s 2s /usr/local/lib/surface-sleep-checkpoint "$1" ;;
+esac
