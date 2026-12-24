@@ -1,0 +1,109 @@
+#!/usr/bin/python3 -I
+"""Keep a small, ordered record of suspend progress across abrupt resets."""
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import sys
+import syslog
+import time
+
+DIRECTORY = Path("/var/log/surface-sleep")
+KEEP = 256
+
+
+def read(path):
+    try:
+        return Path(path).read_text().strip() or None
+    except OSError:
+        return None
+
+
+def snapshot(phase):
+    record = {
+        "phase": phase,
+        "boot": read("/proc/sys/kernel/random/boot_id"),
+        "invocation": os.getenv("INVOCATION_ID"),
+        "epoch": time.time(),
+        "boottime": time.clock_gettime(time.CLOCK_BOOTTIME),
+        "monotonic": time.monotonic(),
+        "rtc_epoch": read("/sys/class/rtc/rtc0/since_epoch"),
+        "kernel": os.uname().release,
+        "lid": read("/proc/acpi/button/lid/LID0/state"),
+        "ac": read("/sys/class/power_supply/ADP1/online"),
+        "battery_pct": read("/sys/class/power_supply/BAT1/capacity"),
+        "energy_uwh": read("/sys/class/power_supply/BAT1/energy_now"),
+        "mem_sleep": read("/sys/power/mem_sleep"),
+        "success": read("/sys/power/suspend_stats/success"),
+        "fail": read("/sys/power/suspend_stats/fail"),
+        "gpu_runtime": read("/sys/bus/pci/devices/000f:01:00.0/power/runtime_status"),
+        "nvme_runtime": read("/sys/class/nvme/nvme0/device/power/runtime_status"),
+        "lid_wake": read("/sys/bus/platform/devices/PNP0C0D:00/power/wakeup"),
+        "power_button_wake": read("/sys/bus/platform/devices/MSHW0040:00/power/wakeup"),
+        "keyboard_wake": read("/sys/bus/i2c/devices/i2c-MSHW0794:00/power/wakeup"),
+        "touchpad_wake": read("/sys/bus/i2c/devices/i2c-MSHW0734:00/power/wakeup"),
+    }
+    if phase in ("post", "result"):
+        irq = read("/sys/power/pm_wakeup_irq")
+        if irq and irq.isdecimal():
+            record["wake_irq"] = irq
+            record["wake_action"] = read(f"/sys/kernel/irq/{irq}/actions")
+        record["failed_device"] = read("/sys/power/suspend_stats/last_failed_dev")
+        record["failed_step"] = read("/sys/power/suspend_stats/last_failed_step")
+    if phase == "result":
+        record["service_result"] = os.getenv("SERVICE_RESULT")
+        record["exit_status"] = os.getenv("EXIT_STATUS")
+    return record
+
+
+def check_previous(record, previous):
+    if record["phase"] != "boot" or record["boot"] == previous.get("boot"):
+        return
+    record["previous_boot"] = previous.get("boot")
+    record["previous_phase"] = previous.get("phase")
+    if previous.get("phase") in ("prepare", "pre", "post"):
+        record["incomplete_suspend"] = previous.get("invocation") or "unknown"
+
+
+def save(record):
+    # Use sequence numbers because the firmware clock can jump backwards at boot.
+    with (DIRECTORY / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        files = sorted(path for path in DIRECTORY.glob("*.json") if path.stem.isdecimal())
+        number = 1
+        if files:
+            number = int(files[-1].stem) + 1
+            if record["phase"] == "boot":
+                try:
+                    previous = json.loads(files[-1].read_bytes())
+                except (OSError, ValueError):
+                    previous = None
+                if isinstance(previous, dict):
+                    check_previous(record, previous)
+                else:
+                    record["unreadable_checkpoint"] = files[-1].name
+
+        pending = DIRECTORY / ".pending"
+        with pending.open("w") as output:
+            print(json.dumps(record), file=output)
+            output.flush()
+            os.fsync(output.fileno())
+        pending.replace(DIRECTORY / f"{number:012d}.json")
+        for expired in files[:max(0, len(files) + 1 - KEEP)]:
+            expired.unlink()
+        directory_fd = os.open(DIRECTORY, os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    event = snapshot(sys.argv[1])
+    save(event)
+    syslog.openlog("surface-sleep")
+    warning = "incomplete_suspend" in event or "unreadable_checkpoint" in event
+    level = syslog.LOG_WARNING if warning else syslog.LOG_INFO
+    syslog.syslog(level, json.dumps(event))

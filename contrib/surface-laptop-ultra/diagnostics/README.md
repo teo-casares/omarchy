@@ -9,6 +9,7 @@ These optional units capture evidence for intermittent NVIDIA startup failures o
 | Battery, thermal zone, watchdog and suspend counters before entry and when the suspend service returns, plus the first recorded wake IRQ when available | `journalctl -b -u systemd-suspend.service` |
 | Btrfs root device error counters and selected cached NVMe health counters at boot, before suspend and when the suspend service returns | Entries beginning with `Storage snapshot` in either unit journal |
 | EFI panic records when the kernel manages to write one | `/sys/fs/pstore/` or the archive configured for `systemd-pstore.service` |
+| Optional ordered sleep checkpoints, including the last phase observed before a reboot | `sudo journalctl -t surface-sleep -o cat` or root-only files in `/var/log/surface-sleep/` |
 
 The GPU collector samples the kernel journal without opening a GPU device. The tmpfiles configuration sets 14-day age-based cleanup on the root-only report directory and enables kernel suspend/resume callback timing messages where supported. Firmware slots can contain records from earlier boots. A pre-suspend entry without a return records the last observable service phase. The NVMe SMART update timestamp identifies the cached UDisks sample. Compare the sample time and cumulative counters across captures to establish when UDisks observed a change. A hard power loss can leave the firmware and kernel with no opportunity to write a final record. Review collected data locally before sharing it.
 
@@ -20,7 +21,7 @@ Copy the files using these destinations, creating any missing directories. Compa
 
 | Source | Destination |
 | --- | --- |
-| Files under `system/` | Matching paths under `/etc/systemd/system/` |
+| Files under `system/` except the two optional checkpoint files listed below | Matching paths under `/etc/systemd/system/` |
 | `lib/surface-storage-evidence` and `lib/surface-firmware-evidence` | Matching filenames under `/usr/local/lib/` |
 | `tmpfiles.d/surface-gpu-evidence.conf` | `/etc/tmpfiles.d/surface-gpu-evidence.conf` |
 
@@ -37,6 +38,26 @@ sudo journalctl -b -u surface-boot-evidence.service
 ```
 
 The suspend drop-ins apply to the next normal systemd suspend. The install and verification commands leave the current power state alone. Use journal boot IDs to compare multiple incidents and `journalctl -b -1 -u systemd-suspend.service` for the previous session.
+
+## Optional sleep checkpoints
+
+Install these four files together with Python 3 and GNU coreutils. The service creates the log directory and records startup and service stop. The suspend drop-in records preparation and the service result. The sleep hook captures the pre and post phases alongside other hooks, even when another hook takes longer to finish.
+
+```sh
+sudo install -Dm755 lib/surface-sleep-checkpoint /usr/local/lib/surface-sleep-checkpoint
+sudo install -Dm644 system/surface-sleep-checkpoint.service /etc/systemd/system/surface-sleep-checkpoint.service
+sudo install -Dm644 system/systemd-suspend.service.d/60-surface-checkpoint.conf /etc/systemd/system/systemd-suspend.service.d/60-surface-checkpoint.conf
+sudo install -Dm755 system-sleep/surface-sleep-checkpoint /usr/lib/systemd/system-sleep/surface-sleep-checkpoint
+sudo systemctl daemon-reload
+sudo systemctl enable --now surface-sleep-checkpoint.service
+sudo journalctl -t surface-sleep -o cat -n 10
+```
+
+Each checkpoint is flushed to disk before a copy goes to the journal. The latest 256 records are kept in filename order so a clock correction at boot preserves the sequence. Compare `boottime` and `monotonic` deltas within a single boot to estimate time asleep. Use the suspend invocation ID to match phases, and compare the kernel success and failure counters to distinguish a completed sleep from an aborted attempt. Wake flags reflect the moment of capture and can change while other hooks run.
+
+On a new boot, a last phase of `prepare`, `pre` or `post` produces an `incomplete_suspend` warning with the prior invocation ID. A `post` record means the sleep process reached its return hooks. A missing record can also mean a collector timeout or write failure. A reset while the kernel has userspace frozen or before Linux starts can leave the exact cause unavailable.
+
+To remove the checkpoints, disable the unit with `sudo systemctl disable --now surface-sleep-checkpoint.service`, remove the four installed files above and reload systemd. The captured files stay in `/var/log/surface-sleep/` until removed.
 
 ## Removal
 

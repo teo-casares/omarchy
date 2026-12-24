@@ -1,0 +1,21 @@
+[Unit]
+Description=Record Surface boot and check the last suspend checkpoint
+DefaultDependencies=no
+After=local-fs.target
+Before=systemd-suspend.service shutdown.target
+Conflicts=shutdown.target
+RequiresMountsFor=/var/log/surface-sleep
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+LogsDirectory=surface-sleep
+LogsDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+ExecStart=-/usr/bin/timeout -k 1s 2s /usr/local/lib/surface-sleep-checkpoint boot
+ExecStop=-/usr/bin/timeout -k 1s 2s /usr/local/lib/surface-sleep-checkpoint stop
+
+[Install]
+WantedBy=sysinit.target
